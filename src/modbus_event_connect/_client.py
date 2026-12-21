@@ -367,7 +367,7 @@ class Client:
         for key in resolved.points:
             self._update_polling(key)
         self._update_reachability(True)
-        self._capture.unit_changed()
+        self._capture.unit_changed(scanned=True)
 
     # ========================================================================= the picture
 
@@ -867,6 +867,7 @@ class Client:
         `offline_after_intervals` of the model's fastest interval, so one lost answer does not make
         it unavailable.
         """
+        reachable = self._reachability.reachable
         if answered:
             silent = self._reachability.silent
             self._reachability.answered(self._scheduler)
@@ -875,6 +876,8 @@ class Client:
         else:
             self._reachability.unanswered()
         self._statuses.set(Status.CONNECTED, self._reachability.reachable)
+        if self._reachability.reachable and not reachable:
+            self._capture.reconnected()
 
     def _fresh_reachability(self) -> Reachability:
         """Reachability as of now, for the model chosen last.

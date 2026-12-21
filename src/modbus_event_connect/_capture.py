@@ -2,11 +2,12 @@
 what changed is kept, with a read a little later and one when the condition ends."""
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import math
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from enum import Enum
@@ -26,8 +27,8 @@ from event_connect import (
 from ._conversion import decode
 from ._device import Outcome, ReadResult
 from ._mapping import Mapper, raw_points
-from ._model import ResolvedModel
-from ._point import Point
+from ._model import ResolvedModel, declared_points
+from ._point import Access, Point
 from ._rules import SETTINGS_CHANGED, CaptureRule, Changed, Condition, ConditionKey
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,7 +44,17 @@ _RETRY_AFTER = 60.0  # guess
 again."""
 
 _MAP_TRIES = 3
-"""Times in a row a mapping request may fail before the map stops until it is asked for again."""
+"""Times in a row a mapping request may fail before the map waits `_MAP_BACK_OFF`."""
+
+_MAP_BACK_OFF = 1800.0  # guess
+"""Seconds a map waits after `_MAP_TRIES` failed requests in a row before it is tried again,
+unless the unit is connected again or scanned again sooner."""
+
+_READ_SHARE = 20
+"""A read keeps the changes, the lowest address first, that fit in this share of `max_bytes`."""
+
+_SLACK = 64
+"""Bytes an export allows for the counts in its summary that leaving things out changes."""
 
 _SEPARATORS = (",", ":")
 """The size cap counts JSON written without spaces."""
@@ -211,6 +222,51 @@ class _Open:
                 "changed": self.changed, "started_at": self.started_at, "ended_at": self.ended_at,
                 "duration_s": self.duration_s, "identity": self.identity, "complete": complete, "reason": reason,
                 "start": self.start, "follow_up": self.follow_up, "end": self.end}
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    """Something an export may leave out."""
+    kind: str
+    """"capture", "occurrence", "baseline" or "map"."""
+    rule: str
+    """The key of the rule it is of; empty for the baseline and the map."""
+    ref: int
+    """A capture's number; the `id` of an occurrence; 0 for the baseline and the map."""
+    size: int
+    """About the bytes leaving it out saves."""
+
+
+@dataclass
+class _Parts:
+    """What one export is made of, made once for it."""
+    summary: _Plain
+    open: dict[int, _Plain]
+    """Each capture still taking its reads, by its number."""
+    baseline: _Plain | None
+    map: _Plain | None
+    sizes: dict[tuple[str, int], int] = field(default_factory=dict[tuple[str, int], int])
+
+    def size(self, key: tuple[str, int], plain: _Plain) -> int:
+        """Bytes of `plain` as JSON, and of the comma before it, worked out once."""
+        found = self.sizes.get(key)
+        if found is None:
+            found = self.sizes[key] = _size(plain) + 1
+        return found
+
+
+def _select(candidates: Sequence[_Candidate], need: int) -> tuple[list[_Candidate], bool]:
+    """What of `candidates`, given in the order they are left out, to leave out to save `need`
+    bytes: each is kept, the last first, while what is kept still leaves `need` saved; and whether
+    that is all of them."""
+    room = sum(candidate.size for candidate in candidates) - need
+    out: list[_Candidate] = []
+    for candidate in reversed(candidates):
+        if candidate.size <= room:
+            room -= candidate.size
+        else:
+            out.append(candidate)
+    return out, len(out) == len(candidates)
 
 
 Read = Callable[[Sequence[Point[Any]]], Awaitable[Mapping[str, ReadResult]]]
@@ -388,23 +444,32 @@ class Capture:
         `summary`, `occurrences` of each rule, `captures` of each rule, the `map` and the
         `baseline`, the latest full read.
 
-        To fit, the oldest captures kept after each rule's first go first, then the oldest
-        occurrences, then the newest of the first captures; then the baseline and the map are left
-        out of it, as the summary's `omitted` says. The counters stay.
+        To fit, what is held is left out of it, not dropped, in this order: the oldest captures
+        kept after each rule's first, the oldest occurrences, the baseline, the map, the newest of
+        the captures still taking their reads, and the newest of each rule's first captures. Each
+        is given while it fits, the last of that order first, so that something is left out only
+        where what comes after it in that order does not leave room for it. The summary's `omitted` names the parts left out, and its
+        `left_out` counts the captures and occurrences left out; each rule's counters count what
+        is left out as dropped. Should even the summary not fit, only `format_version` and a
+        summary of `running`, `omitted: ["everything"]` and no rules are given.
         """
         self._trim()
-        omitted: list[str] = []
-        while True:
-            exported = self._exported(omitted)
-            excess = _size(exported) - self._settings.max_bytes
-            if excess <= 0 or self._shed(excess):
-                if excess <= 0:
-                    return exported
-                continue
-            part = next((part for part in ("baseline", "map") if exported[part] is not None), None)
-            if part is None:
-                return exported
-            omitted.append(part)
+        cap = self._settings.max_bytes
+        parts = self._parts()
+        exported = self._exported(parts, ())
+        size = _size(exported)
+        need = size - cap
+        candidates = list(self._candidates(parts)) if size > cap else []
+        while size > cap:
+            out, everything = _select(candidates, need)
+            exported = self._exported(parts, out)
+            size = _size(exported)
+            if size > cap and everything:
+                return {"format_version": FORMAT_VERSION,
+                        "summary": {"running": self._running, "omitted": ["everything"], "rules": []},
+                        "occurrences": {}, "captures": {}, "map": None, "baseline": None}
+            need += size - cap + _SLACK
+        return exported
 
     def load(self, data: Mapping[str, object]) -> None:
         """Take what an `export()` gave, in place of what is held, as after a restart: captures
@@ -460,26 +525,23 @@ class Capture:
             found.append(self._baseline_due)
         return min(found) if found else None
 
-    def unit_changed(self) -> None:
+    def unit_changed(self, *, scanned: bool = False) -> None:
         """Take in what the unit now is: its rules, the points they read, and the registers its
-        points cover; a map of another model, identity or limit is made again."""
+        points cover; a map of another model, identity or limit is made again. `scanned` says the
+        unit was scanned, which a map that failed goes on at once."""
         resolved = self._resolved()
         if not self._running or resolved is None:
             return
         model = resolved.model
         index: dict[RawAddress, list[Point[Any]]] = {}
-        secret: set[RawAddress] = set()
         for point in resolved.points.values():
-            for side in (point.read, point.write):
-                if side is None:
-                    continue
-                span = 1 if side.bits else point.registers
-                addresses = [RawAddress(side.space, side.address + i) for i in range(span)]
-                if point.secret:
-                    secret.update(addresses)
-                elif side is point.read:
-                    for address in addresses:
-                        index.setdefault(address, []).append(point)
+            if point.read is not None and not point.secret:
+                for address in _covered(point, point.read):
+                    index.setdefault(address, []).append(point)
+        # Every point the model declares, whatever the identity: a secret register stays secret on
+        # a unit whose sections leave its point out.
+        secret = {address for point in declared_points(model) if point.secret
+                  for side in (point.read, point.write) if side is not None for address in _covered(point, side)}
         self._index, self._secret = index, frozenset(secret)
         enabled = self._settings.enabled_rules
         self._active = {rule.key: rule for rule in self.rules if enabled is None or rule.key in enabled}
@@ -503,13 +565,23 @@ class Capture:
         if current is not None and current.made_for == wanted:
             if self._latest is None and self._baseline_due is None:
                 self._baseline_due = self._clock.monotonic()
-        elif self._mapping_for != wanted:
+        elif self._mapping_for == wanted:
+            if scanned:
+                self.reconnected()
+        else:
             if current is not None:
                 _LOGGER.info("%s is mapped again for capture: its model, identity or the map's limit changed",
                              model.name)
             self._map, self._latest = None, None
             self._begin_map()
         self._wake()
+
+    def reconnected(self) -> None:
+        """Note that the unit is connected again, after it counted as gone: a map that failed goes
+        on at once."""
+        if self._running and self._mapper is not None and self._map_error is not None:
+            self._map_due, self._map_failures = self._clock.monotonic(), 0
+            self._wake()
 
     async def work(self) -> None:
         """Do what is due, after a polling pass's own reads: read the registers the rules name,
@@ -663,8 +735,8 @@ class Capture:
         reason: str | None = None
         current = self._map
         if current is None:
-            reason = (f"the unit has no map: mapping it failed: {self._map_error}" if self._mapper is None
-                      else "the unit has no map yet: it is being mapped")
+            reason = ("the unit has no map yet: it is being mapped" if self._map_error is None
+                      else f"the unit has no map: mapping it failed, and goes on later: {self._map_error}")
         else:
             epoch = self._epoch
             mapper = Mapper(self._require_model().model, self._read, self._clock.sleep)
@@ -701,13 +773,26 @@ class Capture:
             self._store(capture)
 
     def _read_plain(self, snapshot: Snapshot | None, reason: str | None, before: Snapshot | None) -> _Plain:
+        """A read as it is kept: what changed since `before`, the lowest address first, as much
+        as fits in a `_READ_SHARE`th of `max_bytes`; `truncated` and `left_out` say what did
+        not."""
         if snapshot is None:
-            return {"at": self._clock.now().isoformat(), "complete": False, "reason": reason, "changes": []}
+            return {"at": self._clock.now().isoformat(), "complete": False, "reason": reason, "changes": [],
+                    "truncated": False, "left_out": 0}
         if before is None:
             return {"at": snapshot.taken_at.isoformat(), "complete": False,
-                    "reason": "no full read before it to compare with", "changes": []}
+                    "reason": "no full read before it to compare with", "changes": [], "truncated": False,
+                    "left_out": 0}
+        changes = self._changes(before, snapshot)
+        room = self._settings.max_bytes // _READ_SHARE
+        kept = 0
+        for change in changes:
+            room -= _size(change) + 1
+            if room < 0:
+                break
+            kept += 1
         return {"at": snapshot.taken_at.isoformat(), "complete": True, "reason": None,
-                "changes": self._changes(before, snapshot)}
+                "changes": changes[:kept], "truncated": kept < len(changes), "left_out": len(changes) - kept}
 
     def _changes(self, before: Snapshot, after: Snapshot) -> list[_Plain]:
         """Each register that changed, with the points that cover it and what they read; one
@@ -756,14 +841,18 @@ class Capture:
             if self._map_failures < _MAP_TRIES:
                 self._map_due = self._clock.monotonic() + _RETRY_AFTER
                 return
-            _LOGGER.warning("Mapping %s for capture stopped after %d failed tries: %s; capture takes no full "
-                            "read until it is mapped again", resolved.model.name, _MAP_TRIES, err)
-            self._mapper, self._map_error = None, str(err)
+            (_LOGGER.debug if self._map_error is not None else _LOGGER.warning)(
+                "Mapping %s for capture failed %d times in a row: %s; it goes on in %d minutes, or when the "
+                "unit is connected or scanned again", resolved.model.name, _MAP_TRIES, err, _MAP_BACK_OFF // 60)
+            self._map_failures, self._map_error = 0, str(err)
+            self._map_due = self._clock.monotonic() + _MAP_BACK_OFF
             self._changed = True
             return
         if self._mapper is not mapper:
-            return                                       # given up, or begun again, meanwhile
+            return                                       # begun again meanwhile
         self._map_failures = 0
+        if self._map_error is not None:
+            self._map_error, self._changed = None, True
         if not mapper.done:
             return
         addresses = frozenset(address for address in mapper.words if address not in self._secret)
@@ -795,8 +884,9 @@ class Capture:
             data.latest.setdefault(bucket, deque[_Kept]()).append(item)
 
     def _trim(self) -> None:
-        """Shed what is kept beyond `captures_per_rule`, and beyond `max_bytes` by the size of
-        what is kept, before an export measures it exactly."""
+        """Drop what is kept beyond `captures_per_rule`, and the captures and occurrences that
+        alone pass `max_bytes`, which leaving the baseline and the map out of an export cannot
+        make fit."""
         limit = self._settings.captures_per_rule - FIRST_KEPT
         for data in self._data.values():
             for bucket, window in list(data.latest.items()):
@@ -811,15 +901,15 @@ class Capture:
         if excess > 0:
             self._shed(excess)
 
-    def _shed(self, excess: int) -> bool:
-        """Drop captures and occurrences of at least `excess` bytes, in the order `export()`
-        gives; whether anything was dropped."""
+    def _shed(self, excess: int) -> None:
+        """Drop captures and occurrences of at least `excess` bytes: the oldest captures kept
+        after each rule's first, the oldest occurrences, then the newest of the first captures."""
         dropped = 0
         for data, item in sorted(((data, item) for data in self._data.values()
                                   for window in data.latest.values() for item in window),
                                  key=lambda pair: pair[1].number):
             if dropped >= excess:
-                return True
+                return
             window = data.latest[item.bucket]
             window.remove(item)
             if not window:
@@ -838,11 +928,10 @@ class Capture:
         for data, item in sorted(((data, item) for data in self._data.values() for item in data.first),
                                  key=lambda pair: -pair[1].number):
             if dropped >= excess:
-                return True
+                return
             data.first.remove(item)
             data.dropped += 1
             dropped += item.size + 1
-        return dropped > 0
 
     # ============================================================================= output
 
@@ -853,10 +942,10 @@ class Capture:
         current = self._map
         if current is not None:
             state = "complete"
-        elif self._mapper is not None:
-            state = "mapping"
         elif self._map_error is not None:
             state = "failed"
+        elif self._mapper is not None:
+            state = "mapping"
         else:
             state = "none"
         return {
@@ -868,22 +957,69 @@ class Capture:
             "rules": [data.summary(key in self._active, open_by_rule.get(key, 0)) for key, data in self._data.items()],
         }
 
-    def _exported(self, omitted: Sequence[str]) -> _Plain:
+    def _parts(self) -> _Parts:
+        return _Parts(
+            summary=self._summary(),
+            open={capture.number: capture.as_plain(still_open=True) for capture in self._open},
+            baseline=self._latest.as_plain() if self._latest is not None else None,
+            map=self._map.as_plain() if self._map is not None else None)
+
+    def _candidates(self, parts: _Parts) -> Iterator[_Candidate]:
+        """What an export may leave out, in the order it is left out, each with about the bytes
+        leaving it out saves."""
+        def captures(found: Iterable[tuple[str, _Kept]]) -> Iterator[_Candidate]:
+            for key, item in found:
+                yield _Candidate("capture", key, item.number, item.size + 1)
+
+        yield from captures(sorted(((data.key, item) for data in self._data.values()
+                                    for window in data.latest.values() for item in window),
+                                   key=lambda pair: pair[1].number))
+        merged = heapq.merge(*([(str(occurrence["started_at"]), data.key, occurrence)
+                                for occurrence in data.occurrences] for data in self._data.values()),
+                             key=lambda entry: entry[0])
+        for _, key, occurrence in merged:
+            yield _Candidate("occurrence", key, id(occurrence), parts.size(("occurrence", id(occurrence)), occurrence))
+        for part, plain in (("baseline", parts.baseline), ("map", parts.map)):
+            if plain is not None:
+                yield _Candidate(part, "", 0, parts.size((part, 0), plain) - len("null") - 1)
+        for capture in sorted(self._open, key=lambda capture: -capture.number):
+            yield _Candidate("capture", capture.rule.key, capture.number,
+                             parts.size(("capture", capture.number), parts.open[capture.number]))
+        yield from captures(sorted(((data.key, item) for data in self._data.values() for item in data.first),
+                                   key=lambda pair: -pair[1].number))
+
+    def _exported(self, parts: _Parts, out: Collection[_Candidate]) -> _Plain:
+        """The export of `parts`, less `out`."""
+        left = {(candidate.kind, candidate.ref) for candidate in out}
+        omitted = [part for part in ("baseline", "map") if (part, 0) in left]
         captures: dict[str, list[_Plain]] = {}
+        occurrences: dict[str, list[_Plain]] = {}
+        counted: dict[str, tuple[int, int, int]] = {}
         for key, data in self._data.items():
-            records = [dict(item.record) for item in data.kept()]
-            records.extend(capture.as_plain(still_open=True) for capture in self._open if capture.rule.key == key)
-            captures[key] = records
-        baseline = self._latest.as_plain() if self._latest is not None and "baseline" not in omitted else None
-        found_map = self._map.as_plain() if self._map is not None and "map" not in omitted else None
+            kept = [dict(item.record) for item in data.kept() if ("capture", item.number) not in left]
+            still_open = [parts.open[capture.number] for capture in self._open
+                          if capture.rule.key == key and ("capture", capture.number) not in left]
+            captures[key] = [*kept, *(dict(record) for record in still_open)]
+            occurrences[key] = [dict(occurrence) for occurrence in data.occurrences
+                                if ("occurrence", id(occurrence)) not in left]
+            counted[key] = (len(data.kept()) - len(kept), sum(capture.rule.key == key for capture in self._open)
+                            - len(still_open), len(data.occurrences) - len(occurrences[key]))
+        rules: list[_Plain] = []
+        for entry in cast(list[_Plain], parts.summary["rules"]):
+            kept_out, open_out, occurrences_out = counted.get(str(entry["key"]), (0, 0, 0))
+            rules.append({**entry, "kept": cast(int, entry["kept"]) - kept_out,
+                          "open": cast(int, entry["open"]) - open_out,
+                          "dropped": cast(int, entry["dropped"]) + kept_out + open_out,
+                          "occurrences_dropped": cast(int, entry["occurrences_dropped"]) + occurrences_out})
+        left_out = {"captures": sum(kept + still for kept, still, _ in counted.values()),
+                    "occurrences": sum(found for _, _, found in counted.values())}
         return {
             "format_version": FORMAT_VERSION,
-            "summary": {**self._summary(), "omitted": list(omitted)},
-            "occurrences": {key: [dict(occurrence) for occurrence in data.occurrences]
-                            for key, data in self._data.items()},
+            "summary": {**parts.summary, "rules": rules, "omitted": omitted, "left_out": left_out},
+            "occurrences": occurrences,
             "captures": captures,
-            "map": found_map,
-            "baseline": baseline,
+            "map": None if "map" in omitted else parts.map,
+            "baseline": None if "baseline" in omitted else parts.baseline,
         }
 
     def _notify(self) -> None:
@@ -919,7 +1055,15 @@ def _plain(value: object) -> object:
 
 
 def _plain_identity(resolved: ResolvedModel) -> _Plain:
-    return {key: _plain(value) for key, value in resolved.identity.items()}
+    """The unit's identity, less the values of secret identity points."""
+    secret = {point.key for point in resolved.model.identity_points if point.secret}
+    return {key: _plain(value) for key, value in resolved.identity.items() if key not in secret}
+
+
+def _covered(point: Point[Any], side: Access) -> list[RawAddress]:
+    """The registers, or bits, one side of `point` spans."""
+    span = 1 if side.bits else point.registers
+    return [RawAddress(side.space, side.address + i) for i in range(span)]
 
 
 def _size(value: object) -> int:

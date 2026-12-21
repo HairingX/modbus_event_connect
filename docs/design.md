@@ -613,11 +613,16 @@ rate: a rule over a value nobody reads would otherwise never be checked.
 capture starts: `Mapper` (4.6), from the lowest number of each mapped space for `map_limit`
 numbers, the whole space by default. It runs one read a polling pass, after the pass's own
 reads and those of capture, so polling goes on and the map may take minutes on a slow gateway.
-A read that fails is sent again a minute later; after three failures in a row the map stops
-until it is asked for again or the unit changes, and every capture says why it has no full read.
-The map keeps the model, the identity and the limit it was made for; another of any, as after a
-firmware update that changes the identity, maps the unit again. After the map, a full read is
-taken at once: the baseline. Registers a secret point covers are never in the map.
+A read that fails is sent again a minute later; after three failures in a row the map waits 30
+minutes, a guess, and goes on where it stopped, so that a gateway down for a while does not
+leave capture without a map for weeks; it goes on at once when the unit is connected again
+after it counted as gone, or is scanned again, and every capture meanwhile says why it has no
+full read. A unit that keeps failing while it answers polling is asked three times each 30
+minutes, not more. The map keeps the model, the identity and the limit it was made for; another
+of any, as after a firmware update that changes the identity, maps the unit again. After the
+map, a full read is taken at once: the baseline. Registers any secret point of the model covers
+are never in the map, whether or not the unit's sections include that point, and the value of a
+secret identity point is in no capture and in no map.
 
 **A capture.** When a rule starts, every mapped register is read in one polling pass, before
 any read of the map; several captures due in one pass share the read. The follow-up is read
@@ -631,16 +636,31 @@ a point that cannot be written, with a deadband - that moved less than its deadb
 a setting, a flag or a code never is. A register no point describes is left out when it moved
 less than the setting `raw_deadband`, which is 0 by default: no default suits a register whose
 meaning is unknown, and a flag moves by 1. A full read that fails or goes unanswered leaves its
-capture incomplete with the reason; polling goes on.
+capture incomplete with the reason; polling goes on. A read keeps its changes, the lowest
+address first, up to a twentieth of `max_bytes`, and says with `truncated` and `left_out` how
+many it did not keep, so that no read, not even of a capture still taking its reads, can fill
+the cap alone.
 
 **What is kept.** Of each rule, the first 10 captures always, and the latest up to
 `captures_per_rule` (10 to 200, 50 by default); a rule of `Changed` keeps the latest of each value
 apart, so one flapping value cannot crowd out the rest. Every occurrence is counted, with when it
 started and how long it lasted, and so are the captures dropped. The data has a hard cap,
-`max_bytes` (10 MB by default), on its size as JSON without spaces: `export()` measures what it
-gives and sheds the oldest of the latest captures first, then the oldest occurrences, then the
-newest of the first captures, then the baseline and the map; the counters always stay. Captures
-are also shed by their size as they are kept, so the memory held stays near the cap.
+`max_bytes` (10 MB by default), on its size as JSON without spaces, which `export()` never
+passes. Where all of it does not fit, an export leaves things out of itself, not out of what is
+held, in this order: the oldest of the latest captures, the oldest occurrences, the baseline,
+the map, the newest of the captures still taking their reads, then the newest of the first
+captures. Each is kept, the last of that order first, while it fits beside what was kept before
+it, so something is left out only where what comes later leaves no room for it: the first
+captures stay whenever leaving the baseline and the map out is enough. The summary's `omitted`
+names the parts left out and `left_out` counts the captures and occurrences; each rule's
+counters stay, counting what is left out as dropped. Should even the summary pass the cap, the
+export is `format_version` and a summary of `running` and `omitted: ["everything"]` alone. An
+export that fits is measured once; one that does not is measured again after it leaves things
+out, which is usually enough, and leaves more out each time it is not.
+What is held is dropped for good only where its captures and occurrences alone pass the cap,
+which leaving the baseline and the map out could not help: the oldest of the latest captures,
+the oldest occurrences, then the newest of the first captures, so the memory held stays near
+the cap.
 
 **The data.** The library has no file access: `export()` hands the consumer a new copy, plain
 data JSON holds, which it may write while polling goes on changing what is held; `subscribe()`

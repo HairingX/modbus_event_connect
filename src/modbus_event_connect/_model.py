@@ -134,7 +134,7 @@ class Model(ABC):
     identity_points: Sequence[Point[Any]]
     """Read before the model resolves, to add to what the handshake says about the device."""
     scan_steps: Sequence[ScanStep]
-    capture_rules: Sequence[CaptureRule] = ()
+    capture_rules: Sequence[CaptureRule] = field(default=(), kw_only=True)
     """When a capture is taken of the unit, besides the built-in rule for its settings. Provisional:
     how rules are declared may change while few models use them."""
     timing: Timing = field(init=False, repr=False)

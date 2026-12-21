@@ -404,8 +404,10 @@ capture.stop()                               # what was captured stays until cap
   registers the unit has, as `map_areas` does: one read of it in each polling pass, after the
   pass's own reads, so polling goes on. A loaded map of the same model, identity and limit is
   used again; another identity, as after a firmware update, maps the unit again, and
-  `capture.remap()` does so on request. A map whose request fails three times in a row stops
-  until then, and the summary says why.
+  `capture.remap()` does so on request. A map whose request fails three times in a row waits 30
+  minutes, or until the unit is connected or scanned again, and then goes on where it stopped;
+  meanwhile the summary says why. A register any point marked `secret` covers is never mapped,
+  whatever sections the unit has.
 - **A capture.** Each rule is checked against the values polling reads; a point a rule reads is
   polled while capture is on, and a raw register at the model's fastest rate. When a rule's
   condition comes to hold, every mapped register is read at once, again `follow_up_s` seconds
@@ -414,18 +416,24 @@ capture.stop()                               # what was captured stays until cap
   the start read against the full read before it, the others against the start read, so each
   capture stands on its own. A measurement that moved less than its `deadband` is left out,
   and so is a register no point describes that moved less than `raw_deadband` (0: none is).
-  A point marked `secret` is never read into a capture. A read that fails leaves its capture
-  incomplete, with the reason, and polling goes on.
+  A point marked `secret` is never read into a capture, nor is the value of a secret identity
+  point. A read keeps the changes, the lowest address first, that fit in a twentieth of
+  `max_bytes`; `truncated` and `left_out` say how many did not. A read that fails leaves its
+  capture incomplete, with the reason, and polling goes on.
 - **Rules.** Besides the model's own, the built-in rule `"settings_changed"` captures any change
   of a point that can be read and written. `capture.rules` lists them all, each with a stable
   `key` and a `name`; `CaptureSettings(enabled_rules=...)` keeps only those keys, and ignores a
   key no rule has.
 - **What is kept.** Of each rule, the first 10 captures and the latest after them, up to
   `captures_per_rule` (10 to 200); a rule of `Changed` keeps the latest of each value apart.
-  Every occurrence is counted, with its start and how long it lasted. `export()` stays within
-  `max_bytes` as JSON without spaces: the oldest of the latest captures go first, then the
-  oldest occurrences, the newest of the first captures, and last the baseline and the map; the
-  counters always stay.
+  Every occurrence is counted, with its start and how long it lasted. `export()` never passes
+  `max_bytes` as JSON without spaces. To fit, it leaves things out of that export, in this
+  order: the oldest of the latest captures, the oldest occurrences, the baseline, the map, the
+  newest of the captures still taking their reads, and last the newest of the first captures.
+  It leaves something out only where what comes later in that order leaves no room for it, so
+  the first captures stay whenever leaving the baseline and the map out is enough. What is left
+  out is still held, and the summary's `omitted` and `left_out` say what is missing; the
+  counters stay. Only captures and occurrences that alone pass `max_bytes` are dropped for good.
 - **The data.** `export()` gives a new copy: `format_version`, `summary` - the settings, the
   map's state and each rule's counters - then `occurrences` and `captures` of each rule, the
   `map` and the `baseline`, the latest full read. `summary()` gives the first two alone.

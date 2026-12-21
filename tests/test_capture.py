@@ -6,16 +6,29 @@ import logging
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timezone
 from enum import IntEnum
 from typing import Any, cast
 
 import pytest
 
-from event_connect import Key, Level, ModelError, NotConnectedError, PollRate, RawAddress, Snapshot
+from event_connect import (
+    CircuitBreaker,
+    Fixed,
+    Key,
+    Level,
+    ModelError,
+    NotConnectedError,
+    PollRate,
+    RawAddress,
+    Retry,
+    Snapshot,
+    Status,
+)
 from event_connect.testing import FakeClock
 from modbus_event_connect import Point, Section
-from modbus_event_connect._capture import _decoded, _plain, _within_deadband
+from modbus_event_connect._capture import _Candidate, _decoded, _plain, _select, _within_deadband
 from modbus_event_connect._client import Client
 from modbus_event_connect._mapping import raw_points
 from modbus_event_connect._data_type import DataType
@@ -153,6 +166,35 @@ def _rule(client: Client, key: str) -> dict[str, Any]:
     return next(rule for rule in _summary(client)["rules"] if rule["key"] == key)
 
 
+def _map_requests(unit: SimulatedModbusDevice) -> int:
+    """Requests for the holding register 20, which only the map reads."""
+    return sum(request.function is FunctionCode.READ_HOLDING_REGISTERS and request.address <= 20
+               < request.address + request.count for request in unit.requests)
+
+
+def _json_size(value: object) -> int:
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def _set_cap(client: Client, max_bytes: int) -> None:
+    """Set `max_bytes` to below what a setting may be, to reach what only a small cap reaches."""
+    object.__setattr__(client.capture.settings, "max_bytes", max_bytes)
+
+
+def _large_snapshot() -> Snapshot:
+    """A full read larger than the smallest cap, as a large map gives, made without reading it."""
+    return Snapshot(datetime.now(timezone.utc), {RawAddress("input", n): 12345 for n in range(20_000)}, frozenset())
+
+
+async def _faults(client: Client, clock: FakeClock, unit: SimulatedModbusDevice, count: int) -> None:
+    """`count` captures of the fault rule, each with its reads taken."""
+    for value in range(1, count + 1):
+        unit.input_registers[10] = value
+        await _after(client, clock, 10)
+        unit.input_registers[10] = 0
+        await _after(client, clock, 30)
+
+
 def _changes(read: Mapping[str, Any]) -> dict[tuple[str, int], tuple[int | None, int | None, list[Any]]]:
     return {(change["space"], change["number"]): (change["old"], change["new"], change.get("points", []))
             for change in read["changes"]}
@@ -196,6 +238,36 @@ async def test_the_unit_is_mapped_once_one_request_a_pass_after_the_pass_reads()
     exported = _export(client)
     assert exported["map"]["addresses"] == {"input": [[10, 14], [30, 30]], "holding": [[1, 1], [5, 5]]}
     assert "7" not in exported["baseline"]["values"]["holding"]
+
+
+
+async def test_a_secret_point_is_never_mapped_even_where_its_section_leaves_it_out() -> None:
+    pin = Point(Key("pin", int), read=HoldingRegister(9), write=HoldingRegister(9), secret=True,
+                poll_rate=PollRate.SLOW)
+    model = _with_rules(modbus_model([Section(_points()), Section([pin], when=lambda identity: False)]),
+                        [FAULT_RULE])
+    unit = _unit()
+    unit.holding_registers[9] = 4321
+    client, clock, unit = await _capturing(model, unit)
+    unit.holding_registers[9] = 4322
+    unit.input_registers[10] = 3
+    await _after(client, clock, 10)
+    exported = _export(client)
+    assert exported["map"]["addresses"]["holding"] == [[1, 1], [5, 5]]
+    assert "9" not in exported["baseline"]["values"]["holding"]
+    assert "4321" not in json.dumps(exported) and "4322" not in json.dumps(exported)
+
+
+async def test_the_value_of_a_secret_identity_point_is_never_exported() -> None:
+    serial = Point(Key("serial", int), read=HoldingRegister(1), secret=True, poll_rate=PollRate.STATIC)
+    model = _with_rules(modbus_model([Section(_points())], identity_points=[serial]), [FAULT_RULE])
+    client, clock, unit = await _capturing(model)
+    unit.input_registers[10] = 5
+    await _after(client, clock, 10)
+    exported = _export(client)
+    assert exported["map"]["identity"] == {}
+    assert exported["captures"]["fault"][0]["identity"] == {}
+    assert '"serial"' not in json.dumps(exported)
 
 
 # ============================================================================ a capture
@@ -516,39 +588,148 @@ async def test_the_export_never_grows_past_its_cap_and_keeps_the_first_captures_
     assert len(exported["captures"]["hot"]) == 1
 
 
-async def test_when_the_first_captures_alone_pass_the_cap_the_newest_of_them_go() -> None:
+async def test_when_the_first_captures_alone_pass_the_cap_the_newest_of_them_go_last() -> None:
     unit = _unit()
     for number in range(100, 600):
         unit.input_registers[number] = number
     model = _model([CaptureRule("code", "Code", Changed(FAULT), follow_up_s=1)])
     settings = CaptureSettings(map_limit=600, max_bytes=100_000)
     client, clock, unit = await _capturing(model, unit, settings)
-    for value in range(1, 4):
+    for value in range(1, 13):
         unit.input_registers[10] = value
         for number in range(100, 600):
             unit.input_registers[number] = (value * 7 + number) & 0xFFFF
         await _after(client, clock, 10)
     await _after(client, clock, 1)
     exported = _export(client)
-    assert len(json.dumps(exported, separators=(",", ":"), ensure_ascii=False).encode()) <= 100_000
-    assert [c["changed"][0]["new"] for c in exported["captures"]["code"]] == [1, 3]
-    assert _rule(client, "code")["count"] == 3 and _rule(client, "code")["dropped"] == 1
-    assert exported["summary"]["omitted"] == []
+    assert _json_size(exported) <= 100_000
+    kept = exported["captures"]["code"]
+    assert all(read["truncated"] for capture in kept for read in (capture["start"], capture["follow_up"]))
+    assert [c["changed"][0]["new"] for c in kept] == list(range(1, len(kept) + 1))
+    assert {c["kept"] for c in kept} == {"first"} and len(kept) < FIRST_KEPT
+    assert exported["summary"]["omitted"][0] == "baseline"
+    assert exported["occurrences"]["code"] == []
+    rule = _rule(client, "code")                     # dropped: the captures alone pass the cap
+    assert (rule["count"], rule["kept"], rule["dropped"], rule["occurrences_dropped"]) == (12, len(kept),
+                                                                                           12 - len(kept), 12)
 
 
-async def test_what_still_passes_the_cap_leaves_the_baseline_and_then_the_map_out() -> None:
-    client, _, _ = await _capturing()
-    full = client.capture.export()
-    settings = client.capture.settings
-    without = {**full, "baseline": None, "summary": {**cast(dict[str, Any], full["summary"]), "omitted": ["baseline"]}}
-    # Below what a setting may be, to reach the last resort.
-    object.__setattr__(settings, "max_bytes", len(json.dumps(without, separators=(",", ":")).encode()))
+async def test_a_baseline_too_large_is_left_out_and_every_capture_stays() -> None:
+    client, clock, unit = await _capturing(settings=CaptureSettings(map_limit=LIMIT, max_bytes=100_000))
+    await _faults(client, clock, unit, 12)
+    client.capture._latest = _large_snapshot()
     exported = _export(client)
+    assert _json_size(exported) <= 100_000
     assert exported["summary"]["omitted"] == ["baseline"]
+    assert exported["summary"]["left_out"] == {"captures": 0, "occurrences": 0}
     assert exported["baseline"] is None and exported["map"] is not None
-    object.__setattr__(settings, "max_bytes", 10)
+    assert [c["kept"] for c in exported["captures"]["fault"]] == ["first"] * FIRST_KEPT + ["latest"] * 2
+    assert len(exported["occurrences"]["fault"]) == 12
+    rule = _rule(client, "fault")
+    assert (rule["kept"], rule["dropped"], rule["occurrences_dropped"]) == (12, 0, 0)
+
+
+async def test_a_baseline_and_a_map_too_large_are_both_left_out_before_any_capture() -> None:
+    client, clock, unit = await _capturing(settings=CaptureSettings(map_limit=LIMIT, max_bytes=100_000))
+    await _faults(client, clock, unit, 12)
+    capture = client.capture
+    assert capture._map is not None
+    capture._latest = _large_snapshot()
+    capture._map = replace(capture._map, addresses=frozenset(RawAddress("input", n) for n in range(0, 40_000, 2)))
     exported = _export(client)
-    assert exported["summary"]["omitted"] == ["baseline", "map"] and exported["map"] is None
+    assert _json_size(exported) <= 100_000
+    assert exported["summary"]["omitted"] == ["baseline", "map"]
+    assert exported["baseline"] is None and exported["map"] is None
+    assert len(exported["captures"]["fault"]) == 12 and len(exported["occurrences"]["fault"]) == 12
+
+
+async def test_what_is_left_out_of_an_export_is_only_left_out_the_oldest_latest_capture_first() -> None:
+    client, clock, unit = await _capturing()
+    await _faults(client, clock, unit, 12)
+    _set_cap(client, 99_999)                          # as many digits in the summary as the cap below
+    full = _export(client)
+    assert full["summary"]["omitted"] == [] and full["summary"]["left_out"] == {"captures": 0, "occurrences": 0}
+    oldest_latest = full["captures"]["fault"][FIRST_KEPT]
+    assert oldest_latest["kept"] == "latest"
+    _set_cap(client, _json_size(full) - 1)
+    exported = _export(client)
+    assert exported["captures"]["fault"] == [c for c in full["captures"]["fault"] if c is not oldest_latest]
+    assert exported["summary"]["omitted"] == []
+    assert exported["summary"]["left_out"] == {"captures": 1, "occurrences": 0}
+    rule = next(rule for rule in exported["summary"]["rules"] if rule["key"] == "fault")
+    assert (rule["kept"], rule["dropped"]) == (11, 1)
+    assert (_rule(client, "fault")["kept"], _rule(client, "fault")["dropped"]) == (12, 0)
+    _set_cap(client, 99_999)
+    assert _export(client) == full
+
+
+async def test_what_an_export_may_leave_out_comes_in_its_order() -> None:
+    client, clock, unit = await _capturing()
+    await _faults(client, clock, unit, 12)
+    unit.input_registers[10] = 5
+    await _after(client, clock, 10)                   # a capture still taking its reads
+    capture = client.capture
+    data = capture._data["fault"]
+    order = [(candidate.kind, candidate.ref) for candidate in capture._candidates(capture._parts())]
+    assert order == [("capture", 11), ("capture", 12),
+                     *(("occurrence", id(occurrence)) for occurrence in data.occurrences),
+                     ("baseline", 0), ("map", 0), ("capture", 13),
+                     *(("capture", number) for number in range(10, 0, -1))]
+
+
+def test_what_is_left_out_is_what_the_rest_leaves_no_room_for_the_last_kept_first() -> None:
+    sizes = [5, 5, 100, 5]
+    candidates = [_Candidate("capture", "rule", number, size) for number, size in enumerate(sizes)]
+    assert _select(candidates, 50) == ([candidates[2]], False)
+    assert _select(candidates, 8) == ([candidates[1], candidates[0]], False)
+    assert _select(candidates, 113) == ([*reversed(candidates)], True)
+
+
+async def test_an_open_capture_of_many_changes_keeps_the_export_within_its_cap() -> None:
+    unit = _unit()
+    for number in range(100, 3100):
+        unit.input_registers[number] = 1
+    client, clock, unit = await _capturing(unit=unit, settings=CaptureSettings(map_limit=3100, max_bytes=100_000))
+    for number in range(100, 3100):
+        unit.input_registers[number] = 2
+    unit.input_registers[10] = 5                       # the fault starts and holds: the capture stays open
+    await _after(client, clock, 10)
+    exported = _export(client)
+    assert _json_size(exported) <= 100_000
+    [capture] = exported["captures"]["fault"]
+    start = capture["start"]
+    assert capture["open"] and start["complete"] and start["truncated"]
+    assert len(start["changes"]) + start["left_out"] == 3001
+    numbers = [change["number"] for change in start["changes"]]
+    assert numbers[0] == 10 and numbers == sorted(numbers)
+    assert _json_size(start["changes"]) <= 100_000 // 20
+
+
+async def test_an_export_never_passes_its_cap_and_leaves_things_out_in_order() -> None:
+    client, clock, unit = await _capturing()
+    await _faults(client, clock, unit, 12)
+    unit.input_registers[10] = 5
+    await _after(client, clock, 10)                   # a capture still taking its reads
+    full = _export(client)
+    assert not full["captures"]["fault"][0]["start"]["truncated"]
+    size = _json_size(full)
+    fallback = {"format_version": FORMAT_VERSION, "summary": {"running": True, "omitted": ["everything"], "rules": []},
+                "occurrences": {}, "captures": {}, "map": None, "baseline": None}
+    for cap in range(size, _json_size(fallback) - 1, -max(1, size // 300)):
+        _set_cap(client, cap)
+        exported = _export(client)
+        assert _json_size(exported) <= cap
+        if exported == fallback:
+            continue
+        firsts = [c["started_at"] for c in exported["captures"]["fault"] if c["kept"] == "first"]
+        assert firsts == [c["started_at"] for c in full["captures"]["fault"][:len(firsts)]]
+        if len(firsts) < FIRST_KEPT:                  # the first go only where nothing else made room
+            assert "latest" not in [c["kept"] for c in exported["captures"]["fault"]]
+    _set_cap(client, 10)
+    assert _export(client) == fallback
+    client.capture.stop()
+    client.capture.load(fallback)
+    assert _summary(client)["rules"] == []
 
 
 # ========================================================================= export, load
@@ -564,7 +745,8 @@ async def test_an_export_is_plain_json_that_capturing_on_leaves_as_it_was() -> N
     assert json.loads(json.dumps(exported)) == exported
     summary = client.capture.summary()
     assert set(summary) == {"format_version", "summary"}
-    assert summary["summary"] == {key: value for key, value in exported["summary"].items() if key != "omitted"}
+    assert summary["summary"] == {key: value for key, value in exported["summary"].items()
+                                  if key not in ("omitted", "left_out")}
     as_given = json.dumps(exported)
     unit.input_registers[10] = 0
     unit.input_registers[13] = 70
@@ -705,7 +887,7 @@ async def test_remap_maps_the_unit_again_and_while_off_only_forgets_the_map() ->
     assert _export(client)["map"] is None
 
 
-async def test_a_map_that_keeps_failing_stops_and_captures_say_why_until_it_is_asked_for_again(
+async def test_a_map_that_keeps_failing_waits_captures_say_why_and_a_new_scan_goes_on_with_it(
         caplog: pytest.LogCaptureFixture) -> None:
     unit = _unit()
     client, clock = await _connected(_model(), unit)
@@ -717,16 +899,66 @@ async def test_a_map_that_keeps_failing_stops_and_captures_say_why_until_it_is_a
             clock.advance(60)
     summary = _summary(client)
     assert summary["map"]["state"] == "failed" and "no answer" in summary["map"]["error"]
-    assert "Mapping Bare for capture stopped after 3 failed tries" in caplog.text
+    assert "Mapping Bare for capture failed 3 times in a row" in caplog.text
+    assert "it goes on in 30 minutes, or when the unit is connected or scanned again" in caplog.text
     unit.input_registers[10] = 3
     await _after(client, clock, 10)
-    assert _captures(client, "fault")[0]["start"]["reason"].startswith("the unit has no map: mapping it failed")
+    reason = _captures(client, "fault")[0]["start"]["reason"]
+    assert reason.startswith("the unit has no map: mapping it failed, and goes on later")
+    unit.requests.clear()
+    await client.disconnect()
+    await client.connect()                            # still failing: tried again at once
+    await _settle(client)
+    assert _map_requests(unit) == 1 and _summary(client)["map"]["state"] == "failed"
+    del unit.faults[(FunctionCode.READ_HOLDING_REGISTERS, 20)]
     await client.disconnect()
     await client.connect()
+    await _settle(client)
+    assert _summary(client)["map"]["state"] == "complete" and _summary(client)["map"]["error"] is None
+
+
+async def test_a_map_that_failed_goes_on_after_a_long_wait_while_the_unit_stays_connected() -> None:
+    unit = _unit()
+    client, clock = await _connected(_model(), unit)
+    unit.faults[(FunctionCode.READ_HOLDING_REGISTERS, 20)] = NO_ANSWER
+    client.capture.start(CaptureSettings(map_limit=LIMIT))
+    for _ in range(3):
+        await _settle(client)
+        clock.advance(60)
     assert _summary(client)["map"]["state"] == "failed"
     del unit.faults[(FunctionCode.READ_HOLDING_REGISTERS, 20)]
-    client.capture.remap()
-    await _settle(client)
+    unit.requests.clear()
+    await _after(client, clock, 1600)
+    assert _map_requests(unit) == 0 and _summary(client)["map"]["state"] == "failed"
+    await _after(client, clock, 200)
+    assert _summary(client)["map"]["state"] == "complete"
+
+
+async def test_a_map_that_failed_goes_on_when_the_unit_is_reached_again() -> None:
+    unit = _unit()
+    gateway = SimulatedModbusGateway({1: unit})
+    clock = FakeClock(autojump=True)
+    model = _model()
+    device = ModbusDevice(gateway, unit_id=1, clock=clock, models=[model], timeout_margin=TIMEOUT_MARGIN,
+                          reconnect=CircuitBreaker(after=3, retry=Retry(Fixed(30.0), None)))
+    client = Client(device, model, offline_after_intervals=OFFLINE_AFTER_INTERVALS, level=Level.DOCUMENTED,
+                    clock=clock)
+    await client.connect()
+    unit.faults[(FunctionCode.READ_HOLDING_REGISTERS, 20)] = NO_ANSWER
+    client.capture.start(CaptureSettings(map_limit=LIMIT))
+    for _ in range(3):
+        await _settle(client)
+        clock.advance(60)
+    assert _summary(client)["map"]["state"] == "failed"
+    del unit.faults[(FunctionCode.READ_HOLDING_REGISTERS, 20)]
+    gateway.link_down = True                          # a router restarting
+    for _ in range(OFFLINE_AFTER_INTERVALS + 1):
+        await _after(client, clock, 10)
+    assert client.status(Status.CONNECTED).value is False
+    gateway.link_down = False
+    await _after(client, clock, 30)
+    assert client.status(Status.CONNECTED).value is True
+    await _after(client, clock, 10)
     assert _summary(client)["map"]["state"] == "complete"
 
 
@@ -951,6 +1183,21 @@ def test_a_model_refuses_rules_it_cannot_give_their_values() -> None:
 def test_a_model_captures_by_no_rule_of_its_own_unless_it_declares_some() -> None:
     assert modbus_model().capture_rules == ()
     assert _model([FAULT_RULE]).capture_rules == (FAULT_RULE,)
+
+
+def test_a_subclass_of_a_model_may_add_a_field_without_a_default() -> None:
+    @dataclass(frozen=True)
+    class Labelled(ModbusModel):
+        label: str
+
+    base = modbus_model([Section(_points())])
+    labelled = Labelled(base.name, base.manufacturer, base.sections, "label", poll_intervals=base.poll_intervals,
+                        read_back_after=base.read_back_after, write_retry=base.write_retry,
+                        scan_check=base.scan_check, identity_points=base.identity_points, scan_steps=base.scan_steps,
+                        numbering=base.numbering, max_registers=base.max_registers, max_bits=base.max_bits,
+                        single_write=base.single_write, bit_write=base.bit_write, busy=base.busy,
+                        answers_within=base.answers_within, capture_rules=[FAULT_RULE])
+    assert (labelled.label, labelled.capture_rules) == ("label", (FAULT_RULE,))
 
 
 @pytest.mark.parametrize("settings", [
