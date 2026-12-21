@@ -47,7 +47,7 @@ Keys, values, points by their behaviour, the scheduling of reads and what a writ
 sets off are those of [event_connect](https://github.com/HairingX/event_connect), the
 protocol-free core this library is built on; they are imported from here under the same names.
 
-Everything is imported from four places. The modules inside them are internal, and may change in
+Everything is imported from five places. The modules inside them are internal, and may change in
 any release.
 
 | Import from | For |
@@ -56,6 +56,7 @@ any release.
 | `modbus_event_connect.modbus` | Modbus: the connection, the device, register kinds and numbering |
 | `modbus_event_connect.micro_nabto` | micro_nabto: discovery, the session, the device, register kinds |
 | `modbus_event_connect.testing` | testing a model: simulated devices, a fake clock, the model walker |
+| `modbus_event_connect.capture` | capture: rules, and what a unit's registers did when one held (provisional) |
 
 ---
 
@@ -373,6 +374,67 @@ for change in difference(found, after):
   stops the read with `CannotConnectError`. Over Modbus that includes 0x04, so a unit that
   answers 0x04 for an address cannot be mapped yet.
 
+## Capturing what a unit does
+
+**Provisional:** capture is new, and its names and behaviour may change in any release until it
+has served more than one model.
+
+Capture records what a unit's registers did when something happened: a fault, a flag, a setting
+changed. A model declares its rules (see [Capture rules](#capture-rules)); a client's `capture` is
+off until it is started, and while it is off nothing of it runs, so a unit is read exactly as
+without it.
+
+```python
+from modbus_event_connect.capture import CaptureFormatError, CaptureSettings
+
+capture = client.capture                     # after connect()
+try:
+    capture.load(saved)                      # what an export gave before a restart, if any
+except CaptureFormatError:
+    ...                                      # not an export, or of a newer format: start empty
+capture.subscribe(schedule_save)             # told after anything captured changed
+capture.start(CaptureSettings(captures_per_rule=50, max_bytes=10_000_000))
+...
+saved = capture.export()                     # plain data for JSON, no larger than max_bytes
+capture.stop()                               # what was captured stays until capture.clear()
+```
+
+- **The map.** Once started, every address of each space the model maps, from its lowest
+  number for `map_limit` numbers (the whole space by default), is read once to find the
+  registers the unit has, as `map_areas` does: one read of it in each polling pass, after the
+  pass's own reads, so polling goes on. A loaded map of the same model, identity and limit is
+  used again; another identity, as after a firmware update, maps the unit again, and
+  `capture.remap()` does so on request. A map whose request fails three times in a row stops
+  until then, and the summary says why.
+- **A capture.** Each rule is checked against the values polling reads; a point a rule reads is
+  polled while capture is on, and a raw register at the model's fastest rate. When a rule's
+  condition comes to hold, every mapped register is read at once, again `follow_up_s` seconds
+  later (even if the condition has ended), and when the condition no longer holds. Each read
+  keeps what changed, old and new, with the points that cover the register and their values:
+  the start read against the full read before it, the others against the start read, so each
+  capture stands on its own. A measurement that moved less than its `deadband` is left out,
+  and so is a register no point describes that moved less than `raw_deadband` (0: none is).
+  A point marked `secret` is never read into a capture. A read that fails leaves its capture
+  incomplete, with the reason, and polling goes on.
+- **Rules.** Besides the model's own, the built-in rule `"settings_changed"` captures any change
+  of a point that can be read and written. `capture.rules` lists them all, each with a stable
+  `key` and a `name`; `CaptureSettings(enabled_rules=...)` keeps only those keys, and ignores a
+  key no rule has.
+- **What is kept.** Of each rule, the first 10 captures and the latest after them, up to
+  `captures_per_rule` (10 to 200); a rule of `Changed` keeps the latest of each value apart.
+  Every occurrence is counted, with its start and how long it lasted. `export()` stays within
+  `max_bytes` as JSON without spaces: the oldest of the latest captures go first, then the
+  oldest occurrences, the newest of the first captures, and last the baseline and the map; the
+  counters always stay.
+- **The data.** `export()` gives a new copy: `format_version`, `summary` - the settings, the
+  map's state and each rule's counters - then `occurrences` and `captures` of each rule, the
+  `map` and the `baseline`, the latest full read. `summary()` gives the first two alone.
+  `load()` takes an export while capture is off, keeps the map but not the baseline, and keeps
+  a capture still taking its reads as cut short.
+- **Limits.** A change shorter than the poll interval of what a rule reads is missed. After a
+  restart, the first full read is the new "before": a change while the application was down
+  has no proper one.
+
 ## Levels and candidates
 
 Every point says how certain it is that it is what it claims, as its `certainty`: `VERIFIED`,
@@ -427,6 +489,7 @@ the certainty of each point the unit has and each candidate it uses, with the ke
 | `ModelError` | creating a model, `connect()` | The model contradicts itself, or the device was not given it. |
 | `KeyError` | `subscribe()`, `write()` | No model of the client has the key at its level, or this unit does not. |
 | `TypeError` | `value()`, `subscribe()`, `write()` | The key names another type than the model gives the point. |
+| `CaptureFormatError` | `capture.load()` | The data is not a capture export, or one of a newer format. |
 
 ---
 
@@ -865,6 +928,35 @@ A room set up later, or one taken away, is found while polling; nobody needs to 
   subscribers are told `MISSING`.
 - `await client.refresh(rate)`, given the model's `scan_check` rate, checks now, as well as
   reading that rate's points. To find out everything afresh, `disconnect()` and `connect()`.
+
+## Capture rules
+
+**Provisional**, as [capture](#capturing-what-a-unit-does) is. A rule says when a capture is
+taken: while its condition holds, or at each change `Changed` sees. A condition reads point keys,
+or a raw register no point describes yet, named by its space and number:
+
+```python
+from modbus_event_connect import RawAddress
+from modbus_event_connect.capture import All, CaptureRule, Changed, Equals, NotEquals
+
+RULES = [
+    CaptureRule("fault", "Fault", NotEquals(FAULT_CODE, 0)),
+    CaptureRule("pump_stopped", "Pump stopped while heating",
+                All(Equals(RawAddress("input", 7705), 0), Equals(HEATING, True)), follow_up_s=30),
+    CaptureRule("mode", "Mode changed", Changed(MODE)),
+]
+ModbusModel("Heat pump", "Example", [Section(points)], capture_rules=RULES, ...)
+```
+
+- The conditions are `Equals`, `NotEquals`, `In`, `Above` and `Below`, joined by `All`, `Any`
+  and `Not`. Any class with `keys()`, `holds(values)` and `describe()` is a `Condition` too.
+- A rule is checked only when every value it reads is good; until then, what held before stands.
+- `Changed` has no end: a capture of it has a start read and a follow-up. It is a rule's whole
+  condition, never part of another.
+- `key` is stable: it names the rule wherever captures and the choice of rules are stored.
+  `follow_up_s` is whole seconds, 120 unless the rule says otherwise.
+- The model refuses rules that share a key or take `"settings_changed"`, and a rule that reads a
+  key no readable point has, a secret point, or a raw register outside the spaces it maps.
 
 ## Testing a model
 

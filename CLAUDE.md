@@ -13,8 +13,8 @@ quality. How and why it is built as it is: `docs/design.md`. The libraries for W
   reachability, statuses and the parts failures are ridden out with - is `event_connect`'s,
   re-exported here under the same names; a fix to it goes there. This package requires a range
   of it, never one version.
-- Its public API is what `modbus_event_connect`, `.modbus`, `.micro_nabto` and `.testing`
-  export; the modules inside them are internal.
+- Its public API is what `modbus_event_connect`, `.modbus`, `.micro_nabto`, `.capture` and
+  `.testing` export; the modules inside them are internal.
 - Test support - simulators, fake clocks, checks that sample behaviour - lives in `testing/`,
   never in the modules that run in production.
 - Live tests (`tests/test_live_*.py`) only read. They take the device from environment

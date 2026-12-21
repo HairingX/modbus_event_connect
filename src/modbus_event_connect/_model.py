@@ -26,6 +26,7 @@ from event_connect import (
 )
 
 from ._point import Access, Point
+from ._rules import SETTINGS_CHANGED, CaptureRule
 
 # ============================================================================= sections
 
@@ -112,7 +113,8 @@ class Model(ABC):
             given where it does not, a candidate among the identity points, a candidate that
             replaces a key no other point of its sections has, or one that replaces its own key
             with another type, two candidates replacing one point, a refresh naming by key a point
-            a candidate of another key replaces, and whatever its protocol finds.
+            a candidate of another key replaces, capture rules that share a key or read what the
+            model cannot give them, and whatever its protocol finds.
     """
     name: str
     manufacturer: str
@@ -132,6 +134,9 @@ class Model(ABC):
     identity_points: Sequence[Point[Any]]
     """Read before the model resolves, to add to what the handshake says about the device."""
     scan_steps: Sequence[ScanStep]
+    capture_rules: Sequence[CaptureRule] = ()
+    """When a capture is taken of the unit, besides the built-in rule for its settings. Provisional:
+    how rules are declared may change while few models use them."""
     timing: Timing = field(init=False, repr=False)
     """Its `poll_intervals` and `read_back_after`, as a scheduler plans by them."""
     keys: frozenset[str] = field(init=False, repr=False)
@@ -143,6 +148,7 @@ class Model(ABC):
         object.__setattr__(self, "sections", tuple(self.sections))
         object.__setattr__(self, "identity_points", tuple(self.identity_points))
         object.__setattr__(self, "scan_steps", tuple(self.scan_steps))
+        object.__setattr__(self, "capture_rules", tuple(self.capture_rules))
         object.__setattr__(self, "poll_intervals", MappingProxyType(dict(self.poll_intervals)))
         declared = declared_points(self)
         object.__setattr__(self, "keys", frozenset(point.key for point in declared))
@@ -161,6 +167,7 @@ class Model(ABC):
             found.append(f"timing: {err}")
         found += _scan_check_problems(self) + _interval_problems(self, declared) + _candidate_problems(self)
         found += self.declaration_problems(declared)
+        found += _capture_rule_problems(self, declared)
         if found:
             listed = "\n".join(f"  - {problem}" for problem in found)
             raise ModelError(f"model {self.name!r} is not valid:\n{listed}")
@@ -257,6 +264,50 @@ def _candidate_problems(model: Model) -> list[str]:
                 for target in sorted(renamed.intersection(refresh.targets)):
                     found.append(f"{point.key!r}: {name} names {target!r}, which a candidate of another key "
                                  f"replaces; name it by labels")
+    return found
+
+
+def _capture_rule_problems(model: Model, declared: Sequence[Point[Any]]) -> list[str]:
+    """Rules that share a key or take the built-in rule's, and values a rule reads that the model
+    cannot give it: a key no readable point has, a secret point, or a raw address outside the
+    spaces the model maps."""
+    found: list[str] = []
+    readable: dict[str, bool] = {}
+    secret: set[str] = set()
+    secret_addresses: set[tuple[str, int]] = set()
+    spaces: dict[str, Access] = {access.space: access for access in model.mapped_spaces()}
+    for point in declared:
+        readable[point.key] = readable.get(point.key, False) or point.readable
+        if point.secret:
+            secret.add(point.key)
+        for access in (point.read, point.write):
+            if access is not None:
+                spaces.setdefault(access.space, access)
+                if point.secret:
+                    span = 1 if access.bits else point.registers
+                    secret_addresses.update((access.space, access.address + i) for i in range(span))
+    seen: set[str] = set()
+    for rule in model.capture_rules:
+        if rule.key == SETTINGS_CHANGED:
+            found.append(f"capture rule {rule.key!r}: the key is the built-in rule's")
+        elif rule.key in seen:
+            found.append(f"capture rule {rule.key!r} is given twice")
+        seen.add(rule.key)
+        for key in sorted(rule.keys(), key=str):
+            if isinstance(key, str):
+                if key in secret:
+                    found.append(f"capture rule {rule.key!r} reads {key!r}, which is secret")
+                elif not readable.get(key, False):
+                    found.append(f"capture rule {rule.key!r} reads {key!r}, which no readable point of the "
+                                 f"model has")
+                continue
+            access = spaces.get(key.space)
+            if (key.space, key.number) in secret_addresses:
+                found.append(f"capture rule {rule.key!r} reads {key}, where a secret point is")
+            elif access is None:
+                found.append(f"capture rule {rule.key!r} reads {key}, a space the model does not map")
+            elif not any(key.number in numbers for numbers in model.numbers(access)):
+                found.append(f"capture rule {rule.key!r} reads {key}, a number its space has no address for")
     return found
 
 

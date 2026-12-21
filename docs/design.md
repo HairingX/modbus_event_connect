@@ -574,6 +574,89 @@ client's polls keep a session going, a mapping rarely meets a new one.
 What a read found is an `event_connect.Snapshot`, and `difference()` gives what changed between
 two; both are protocol-free.
 
+### 4.7 Capture
+
+**Provisional.** The rule API and the captured data may change without a deprecation period
+until capture has served at least two models.
+
+Capture answers what a unit did when something happened - a fault, a flag, a setting changed -
+over days or weeks, including in registers no model describes yet. It is a tool for debugging
+and bug reports, not for daily use, and it is not tied to the log level. A client's `capture` is
+off until the consumer starts it, and while off nothing of it runs: no map, no condition
+checked, no read, no point polled for it; a unit is read exactly as without it.
+
+**Rules.** A rule is a condition over the unit's current values, with a stable key, a name and
+a follow-up in whole seconds (120 by default). A capture starts when the condition comes to hold
+and ends when it no longer does, so start, follow-up and end follow from any condition. Conditions
+are small composable objects: `Equals`, `NotEquals`, `In`, `Above`, `Below`, joined by `All`,
+`Any` and `Not`; a key is a point's key or a `RawAddress`, a register no point describes. A
+`Condition` is a protocol - `keys()`, `holds(values)`, `describe()` - so a model can write its own
+and a new kind is a new class, never a breaking change; `keys()` says what to read, and
+`describe()` labels each capture. `Changed(*keys)` is the one condition with no end: any change
+of what it watches starts a capture with a start and a follow-up read. It keeps the last value it
+saw, so it is a rule's whole condition, never part of another. A model declares its rules as
+data, in `capture_rules`; the library adds `"settings_changed"`, a `Changed` over every point the
+unit has that can be read and written and is not secret. The model refuses, when it is made,
+rules that share a key or take the built-in one, and a rule that reads a key no readable point
+has, a secret point, or a raw register outside its mapped spaces or numbering. The consumer may
+enable a set of rule keys; a key no rule has is ignored, so a list stored by a consumer survives a
+model that drops a rule, and a new rule is on unless a list leaves it out.
+
+A rule is checked once a polling pass, after its reads, against the values with quality `GOOD`;
+while any value a condition reads is not good, what held before stands, so a lost answer neither
+starts nor ends a capture. The first check after capture starts only sets what holds: a
+condition true from the start has no "before". The points the enabled rules read are polled
+while capture is on, at their own rates, and the raw registers they read at the model's fastest
+rate: a rule over a value nobody reads would otherwise never be checked.
+
+**The map.** A capture reads every register the unit has, so the unit is mapped once when
+capture starts: `Mapper` (4.6), from the lowest number of each mapped space for `map_limit`
+numbers, the whole space by default. It runs one read a polling pass, after the pass's own
+reads and those of capture, so polling goes on and the map may take minutes on a slow gateway.
+A read that fails is sent again a minute later; after three failures in a row the map stops
+until it is asked for again or the unit changes, and every capture says why it has no full read.
+The map keeps the model, the identity and the limit it was made for; another of any, as after a
+firmware update that changes the identity, maps the unit again. After the map, a full read is
+taken at once: the baseline. Registers a secret point covers are never in the map.
+
+**A capture.** When a rule starts, every mapped register is read in one polling pass, before
+any read of the map; several captures due in one pass share the read. The follow-up is read
+`follow_up_s` after the start, from the same plan the host's clock drives (`seconds_until_next_poll()`),
+even when the condition has ended before it; the end read follows when the condition no longer
+holds. Each read keeps the registers that changed, old and new raw words, with every point that
+covers the register and what it reads, by its key: the start read against the full read before
+it, the follow-up and the end read against the start read, or the full read before them where
+the start read failed. So each capture stands alone, and any can be dropped. A measured value -
+a point that cannot be written, with a deadband - that moved less than its deadband is left out;
+a setting, a flag or a code never is. A register no point describes is left out when it moved
+less than the setting `raw_deadband`, which is 0 by default: no default suits a register whose
+meaning is unknown, and a flag moves by 1. A full read that fails or goes unanswered leaves its
+capture incomplete with the reason; polling goes on.
+
+**What is kept.** Of each rule, the first 10 captures always, and the latest up to
+`captures_per_rule` (10 to 200, 50 by default); a rule of `Changed` keeps the latest of each value
+apart, so one flapping value cannot crowd out the rest. Every occurrence is counted, with when it
+started and how long it lasted, and so are the captures dropped. The data has a hard cap,
+`max_bytes` (10 MB by default), on its size as JSON without spaces: `export()` measures what it
+gives and sheds the oldest of the latest captures first, then the oldest occurrences, then the
+newest of the first captures, then the baseline and the map; the counters always stay. Captures
+are also shed by their size as they are kept, so the memory held stays near the cap.
+
+**The data.** The library has no file access: `export()` hands the consumer a new copy, plain
+data JSON holds, which it may write while polling goes on changing what is held; `subscribe()`
+tells it when there is something to save. The top-level keys are `format_version`, `summary` -
+the settings, the map's state, each rule's counters - `occurrences` and `captures` by rule key,
+`map` and `baseline`; `summary()` gives the first two alone, so a reader can ask for the small
+part first. `load()` takes an export, while capture is off: of an unknown or newer format, or
+malformed, it raises `CaptureFormatError` and changes nothing. The map is kept, the baseline is
+not: after a restart the first full read is the new "before", and a change made while the
+consumer was down has none. A capture still taking its reads when it was exported is loaded as
+cut short. `clear()` forgets the captures, counters and occurrences; while capture is off, the
+map and the baseline too.
+
+**Limits.** A change shorter than the poll interval of what a rule reads is missed. On a slow
+gateway the map takes long; a capture still reads only the mapped registers.
+
 ## 5. Freshness and scheduling
 
 ### 5.1 The idea
@@ -1032,7 +1115,7 @@ A library that gets these wrong is worse than none.
 - **Capability tables.** Which peripheral has humidity, which unit has a heat pump — model
   knowledge, changing on a different clock than the library.
 - **Timers.** No polling loop and no background thread; the checks of what the unit has run
-  within `poll()`.
+  within `poll()`, and so does capture (4.7).
 - **Entity shape.** Which value becomes a sensor, a climate entity or a diagnostic is the
   integration's call.
 
