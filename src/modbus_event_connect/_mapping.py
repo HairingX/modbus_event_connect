@@ -82,6 +82,22 @@ def areas(model: Model, limit: int) -> tuple[Area, ...]:
     return tuple(found)
 
 
+def raw_points(model: Model, addresses: Iterable[RawAddress]) -> dict[RawAddress, Point[Any]]:
+    """A point for each of `addresses`, reading its one raw register, or bit.
+
+    Raises:
+        ValueError: an address of a space the model does not map.
+    """
+    spaces = _spaces(model)
+    found: dict[RawAddress, Point[Any]] = {}
+    for address in addresses:
+        space = spaces.get(address.space)
+        if space is None:
+            raise ValueError(f"the {model.name} model maps no space {address.space!r}")
+        found[address] = space.point(address.number)
+    return found
+
+
 class Mapper:
     """Reads registers of one model's spaces as raw words, through `read`, stopping at the first
     request the unit answers busy, leaves unanswered, or answers so that it cannot be read."""
@@ -95,15 +111,54 @@ class Mapper:
         """Every word read."""
         self.missing: set[RawAddress] = set()
         """Every address the unit said it has nothing at."""
+        self._todo: list[tuple[str, list[int]]] = []
+        """The areas `step()` has yet to read, the next last, each as its space and numbers."""
+        self._size = 0
+        """How many addresses the next request of the area being read asks for."""
 
     async def map(self, limit: int) -> None:
         """Read every address of `areas(model, limit)`: each ends with a word or as missing.
 
         Raises:
+            ValueError: `limit` is below 1.
             CannotConnectError: a request was answered busy, left unanswered, or could not be read.
         """
-        for area in areas(self._model, limit):
-            await self._gallop(area.space, list(range(area.start, area.end)))
+        self.begin(limit)
+        while not self.done:
+            await self.step()
+
+    def begin(self, limit: int) -> None:
+        """Plan to read every address of `areas(model, limit)`, one request per `step()`.
+
+        Raises:
+            ValueError: `limit` is below 1.
+        """
+        self._todo = [(area.space, list(range(area.start, area.end))) for area in reversed(areas(self._model, limit))]
+        self._size = self._limit(self._todo[-1][0]) if self._todo else 0
+
+    @property
+    def done(self) -> bool:
+        """Whether `step()` has read every address `begin()` planned."""
+        return not self._todo
+
+    async def step(self) -> None:
+        """Send the next request of what `begin()` planned: as large as the model reads; after a
+        request that held an absent address, from one address, doubling while every address
+        answers, so that a run of absent addresses costs one request each rather than the two a
+        halving pays for each. A request that raises is sent again by the next call.
+
+        Raises:
+            CannotConnectError: the request was answered busy, left unanswered, or could not be read.
+        """
+        space, numbers = self._todo[-1]
+        largest = self._limit(space)
+        part = numbers[:self._size]
+        answered = await self._ask(space, part)
+        del numbers[:len(part)]
+        self._size = min(self._size * 2, largest) if answered else 1
+        if not numbers:
+            self._todo.pop()
+            self._size = self._limit(self._todo[-1][0]) if self._todo else 0
 
     async def reread(self, addresses: Iterable[RawAddress]) -> None:
         """Read `addresses` again, as many in one request as the model reads.
@@ -122,17 +177,6 @@ class Mapper:
             ordered = sorted(numbers)
             for start in range(0, len(ordered), size):
                 await self._ask(name, ordered[start:start + size])
-
-    async def _gallop(self, space: str, numbers: Sequence[int]) -> None:
-        """Read `numbers` in requests as large as the model reads; after a request that held an
-        absent address, from one address, doubling while every address answers, so that a run
-        of absent addresses costs one request each rather than the two a halving pays for each."""
-        largest = self._limit(space)
-        size, start = largest, 0
-        while start < len(numbers):
-            part = numbers[start:start + size]
-            start += len(part)
-            size = min(size * 2, largest) if await self._ask(space, part) else 1
 
     async def _ask(self, space: str, numbers: Sequence[int]) -> bool:
         """Read `numbers` of `space` with the device's own request; whether every one answered.

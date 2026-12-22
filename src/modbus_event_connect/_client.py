@@ -48,6 +48,7 @@ from event_connect import (
     tell,
 )
 
+from ._capture import Capture
 from ._conversion import decode, encode
 from ._device import Device, Outcome, ReadResult
 from ._mapping import Mapper, areas
@@ -165,6 +166,11 @@ class Client:
                                   retry=lambda: self._require_model().model.write_retry,
                                   statuses=self._statuses, log=self._write_log,
                                   answered=self._update_reachability, written=self._taken)
+        self._capture_polled: frozenset[str] = frozenset()
+        """The keys capture asks to be polled while it is on."""
+        self._capture = Capture(clock=self._clock, resolved=lambda: self._resolved, values=self._values,
+                                available=self._is_available, read=self._read_raw,
+                                poll=self._set_capture_polling, wake=self._wake.set)
 
     # ================================================================================= scan
 
@@ -361,6 +367,7 @@ class Client:
         for key in resolved.points:
             self._update_polling(key)
         self._update_reachability(True)
+        self._capture.unit_changed(scanned=True)
 
     # ========================================================================= the picture
 
@@ -561,6 +568,7 @@ class Client:
         removed = frozenset(before[key] for key in before.keys() - after.keys())
         if not added and not removed:
             return
+        self._capture.unit_changed()
         resolved = self._require_model()
         now = self._clock.now()
         for key in removed:
@@ -651,6 +659,7 @@ class Client:
                 await self._run_checks()
             elif self._scheduled_polling:
                 await self._run_checks()
+            await self._capture.work()
         finally:
             self._tell_points(before)
 
@@ -658,7 +667,10 @@ class Client:
         if self._scheduler is None:
             return True
         requested = self._checks_requested
-        return bool(self._scheduler.due()) or (requested is not None and requested <= self._clock.monotonic())
+        capture = self._capture.due_at()
+        now = self._clock.monotonic()
+        return bool(self._scheduler.due()) or (requested is not None and requested <= now) \
+            or (capture is not None and capture <= now)
 
     async def _run_checks(self) -> None:
         """Read again what each due scan read, and scan again where that has changed."""
@@ -694,6 +706,9 @@ class Client:
         due = self._require_scheduler().next_due()
         if due is not None:
             candidates.append(due)
+        capture = self._capture.due_at()
+        if capture is not None:
+            candidates.append(capture)
         return max(0.0, min(candidates) - self._clock.monotonic()) if candidates else None
 
     async def refresh(self, targets: PollRate | Selector | Sequence[str] | None = None, *,
@@ -836,6 +851,7 @@ class Client:
 
     def _store(self, point: Point[Any], data: DataValue[Any], previous: DataValue[Any] | None) -> None:
         self._values[point.key] = data
+        self._capture.value_stored()
         self._subscriptions.report(point, data)
         trigger = point.on_change
         if trigger is not None and previous is not None and changed(previous, data, trigger.when):
@@ -851,6 +867,7 @@ class Client:
         `offline_after_intervals` of the model's fastest interval, so one lost answer does not make
         it unavailable.
         """
+        reachable = self._reachability.reachable
         if answered:
             silent = self._reachability.silent
             self._reachability.answered(self._scheduler)
@@ -859,6 +876,8 @@ class Client:
         else:
             self._reachability.unanswered()
         self._statuses.set(Status.CONNECTED, self._reachability.reachable)
+        if self._reachability.reachable and not reachable:
+            self._capture.reconnected()
 
     def _fresh_reachability(self) -> Reachability:
         """Reachability as of now, for the model chosen last.
@@ -948,6 +967,20 @@ class Client:
                 scheduler.refresh(keys, after=timing.on_write_delay(point), until_stable=effect.until_stable)
         self._wake.set()
 
+    # ============================================================================= capture
+
+    @property
+    def capture(self) -> Capture:
+        """Capture of this unit: off until its `start()`. Provisional: it may change while few
+        models use it."""
+        return self._capture
+
+    def _set_capture_polling(self, keys: frozenset[str]) -> None:
+        """Poll `keys` for capture, in place of the keys it asked for before."""
+        before, self._capture_polled = self._capture_polled, keys
+        for key in before ^ keys:
+            self._update_polling(key)
+
     # ============================================================================ internals
 
     def _require_connected(self) -> None:
@@ -982,8 +1015,8 @@ class Client:
             return
         point = self._resolved.points[key]
         if point.readable:
-            self._scheduler.set_polled(key, should_poll(point, self._subscriptions, self._polled_keys)
-                                       and self._is_available(key))
+            wanted = should_poll(point, self._subscriptions, self._polled_keys) or key in self._capture_polled
+            self._scheduler.set_polled(key, wanted and self._is_available(key))
             self._wake.set()
 
 
